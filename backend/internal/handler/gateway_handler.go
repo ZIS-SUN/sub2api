@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkgerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/tidwall/gjson"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -223,6 +224,49 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by composite groups")
+		return
+	}
+
+	// [viper3-patch] 转发前本地校验：分组可用模型 / max_tokens / messages。
+	// 这三类请求此前被原样转发上游，上游以非标准格式拒绝后被包装成 502，
+	// 客户端无法得到明确的 4xx 语义；现按入口协议在网关本地拦截。
+	if apiKey.Group != nil {
+		allowed := []string(nil)
+		if apiKey.Group.ModelAllowlistEnabled() {
+			allowed = apiKey.Group.ModelAllowlist.Models
+		} else {
+			// 观测到的分组可用模型 ∪ 官方默认目录：真实模型不会误伤，
+			// 明显不存在的型号（不在任一集合）在本地 404，不透传上游。
+			seen := make(map[string]struct{})
+			for _, m := range h.gatewayService.GetAvailableModels(c.Request.Context(), apiKey.GroupID, service.PlatformAnthropic) {
+				if _, ok := seen[m]; !ok {
+					seen[m] = struct{}{}
+					allowed = append(allowed, m)
+				}
+			}
+			for _, m := range defaultModelIDsForPlatform(service.PlatformAnthropic) {
+				if _, ok := seen[m]; !ok {
+					seen[m] = struct{}{}
+					allowed = append(allowed, m)
+				}
+			}
+		}
+		if allowed != nil {
+			found := false
+			for _, m := range allowed {
+				if m == reqModel {
+					found = true
+					break
+				}
+			}
+			if !found {
+				h.errorResponse(c, http.StatusNotFound, "not_found_error", fmt.Sprintf("model: %s", reqModel))
+				return
+			}
+		}
+	}
+	if err := validateAnthropicMessagesFields(body); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	if rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
@@ -2665,4 +2709,26 @@ func (h *GatewayHandler) getUserMsgQueueMode(account *service.Account, parsed *s
 		mode = h.cfg.Gateway.UserMessageQueue.GetEffectiveMode()
 	}
 	return mode
+}
+
+
+// [viper3-patch] validateAnthropicMessagesFields 校验 /v1/messages 关键字段：
+// max_tokens 必须为正整数（缺失/字符串/负数/小数均拒绝），messages 必须为非空数组。
+func validateAnthropicMessagesFields(body []byte) error {
+	maxTokens := gjson.GetBytes(body, "max_tokens")
+	if !maxTokens.Exists() {
+		return fmt.Errorf("max_tokens: Field required")
+	}
+	if maxTokens.Type != gjson.Number {
+		return fmt.Errorf("max_tokens: Invalid type, expected a positive integer")
+	}
+	f := maxTokens.Float()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 {
+		return fmt.Errorf("max_tokens: must be a positive integer")
+	}
+	msgs := gjson.GetBytes(body, "messages")
+	if !msgs.Exists() || !msgs.IsArray() || len(msgs.Array()) == 0 {
+		return fmt.Errorf("messages: at least one message is required")
+	}
+	return nil
 }
