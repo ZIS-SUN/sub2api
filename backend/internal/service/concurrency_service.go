@@ -230,11 +230,19 @@ const (
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
 	cache ConcurrencyCache
+	aimd  *AccountAIMDController // nil 表示 AIMD 功能关闭，行为与原来一致
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
 	accountLoadCache    map[string]cachedAccountLoadBatch
 	accountLoadGroup    singleflight.Group
+}
+
+// SetAIMDController 注入 AIMD 控制器；nil 表示关闭功能。
+func (s *ConcurrencyService) SetAIMDController(c *AccountAIMDController) {
+	if s != nil {
+		s.aimd = c
+	}
 }
 
 type cachedAccountLoadBatch struct {
@@ -348,15 +356,22 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		}, nil
 	}
 
+	// AIMD: 用有效上限取代管理端配置值（有效上限永远不超过 maxConcurrency）。
+	effectiveMax := s.aimd.EffectiveLimit(accountID, maxConcurrency)
+
 	// Generate unique request ID for this slot
 	requestID := generateRequestID()
 
-	acquired, err := s.cache.AcquireAccountSlot(ctx, accountID, maxConcurrency, requestID)
+	// AIMD: Begin 记录本请求的代次，完成时用于判断是否跨越了新的 429。
+	aimdToken := s.aimd.Begin(accountID)
+
+	acquired, err := s.cache.AcquireAccountSlot(ctx, accountID, effectiveMax, requestID)
 	if err != nil {
 		return nil, err
 	}
 
 	if acquired {
+		aimd := s.aimd
 		return &AcquireResult{
 			Acquired: true,
 			ReleaseFunc: func() {
@@ -365,6 +380,8 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
 					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
 				}
+				// AIMD: 释放时记录成功（跨越 429 的请求通过代次令牌自动排除）。
+				aimd.Complete(accountID, aimdToken, maxConcurrency)
 			},
 		}, nil
 	}

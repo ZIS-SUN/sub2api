@@ -525,6 +525,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost] = settings.OpenAIAdvancedSchedulerWeightUpstreamCost
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse] = settings.OpenAIAdvancedSchedulerWeightPreviousResponse
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky] = settings.OpenAIAdvancedSchedulerWeightSessionSticky
+	updates[SettingKeyOpenAIAdvancedSchedulerWeightAccountAge] = settings.OpenAIAdvancedSchedulerWeightAccountAge
+	updates[SettingKeyOpenAIAdvancedSchedulerWeightCooldownRecovery] = settings.OpenAIAdvancedSchedulerWeightCooldownRecovery
+	updates[SettingKeyOpenAIAdvancedSchedulerWeightQuotaPrediction] = settings.OpenAIAdvancedSchedulerWeightQuotaPrediction
 
 	// 余额、订阅到期与账号限额通知
 	updates[SettingKeyBalanceLowNotifyEnabled] = strconv.FormatBool(settings.BalanceLowNotifyEnabled)
@@ -770,6 +773,8 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 			SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost:     settings.OpenAIAdvancedSchedulerWeightUpstreamCost,
 			SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse: settings.OpenAIAdvancedSchedulerWeightPreviousResponse,
 			SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky:    settings.OpenAIAdvancedSchedulerWeightSessionSticky,
+			SettingKeyOpenAIAdvancedSchedulerWeightAccountAge:        settings.OpenAIAdvancedSchedulerWeightAccountAge,
+			SettingKeyOpenAIAdvancedSchedulerWeightCooldownRecovery:  settings.OpenAIAdvancedSchedulerWeightCooldownRecovery,
 		}),
 		expiresAt: time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
 	})

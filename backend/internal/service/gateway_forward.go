@@ -124,6 +124,36 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+
+	// §5.1 语义缓存：非流式、幂等请求命中缓存直接返回，零上游调用。
+	// 缓存在 body 变换前检查（使用客户端原始 body），保证用户感知一致。
+	var semanticKey string
+	if s.semanticCache != nil && IsCacheableRequest(parsed) && parsed.GroupID != nil {
+		// apiKeyID 通过 gin context 获取；取不到时不缓存（安全兜底）。
+		var apiKeyID int64
+		if c != nil {
+			if ak, ok := c.Get("api_key"); ok {
+				type apiKeyIDer interface{ GetID() int64 }
+				if ker, ok2 := ak.(apiKeyIDer); ok2 {
+					apiKeyID = ker.GetID()
+				}
+			}
+		}
+		if apiKeyID > 0 {
+			semanticKey = SemanticCacheKey(*parsed.GroupID, apiKeyID, parsed.Model, parsed.Body.Bytes())
+			if cachedBody, cachedModel, hit := s.semanticCache.Get(semanticKey); hit {
+				// 把缓存的响应体直接写出，构造一个零 usage 的 ForwardResult。
+				if c != nil {
+					c.Data(200, "application/json", cachedBody)
+				}
+				return &ForwardResult{
+					Model:    cachedModel,
+					Stream:   false,
+					Duration: time.Since(startTime),
+				}, nil
+			}
+		}
+	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {
@@ -878,9 +908,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {
+		// §5.1 语义缓存写入：安装响应体捕获，成功后写缓存。
+		if semanticKey != "" {
+			InstallBodyCapture(c)
+		}
 		usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
 		if err != nil {
 			return nil, err
+		}
+		if semanticKey != "" {
+			if body := captureGinResponseBody(c); len(body) > 0 {
+				s.semanticCache.Set(semanticKey, body, originalModel)
+			}
 		}
 	}
 

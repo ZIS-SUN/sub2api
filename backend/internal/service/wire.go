@@ -466,6 +466,16 @@ func ProvideDeferredService(accountRepo AccountRepository, timingWheel *TimingWh
 	return svc
 }
 
+// provideAccountAIMDController 按配置返回 AIMD 控制器；关闭时返回 nil。
+func provideAccountAIMDController(cfg *config.Config) *AccountAIMDController {
+	if cfg == nil || !cfg.Gateway.AccountAIMD.Enabled {
+		return nil
+	}
+	return NewAccountAIMDController(AccountAIMDConfig{
+		SuccessesPerIncrease: cfg.Gateway.AccountAIMD.SuccessesPerIncrease,
+	})
+}
+
 // ProvideConcurrencyService creates ConcurrencyService and starts slot cleanup worker.
 func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountRepository, cfg *config.Config) *ConcurrencyService {
 	svc := NewConcurrencyService(cache)
@@ -475,6 +485,7 @@ func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountReposi
 	if cfg != nil {
 		svc.SetAccountLoadBatchCacheTTL(time.Duration(cfg.Gateway.Scheduling.LoadBatchCacheTTLMS) * time.Millisecond)
 		svc.StartSlotCleanupWorker(accountRepo, cfg.Gateway.Scheduling.SlotCleanupInterval)
+		svc.SetAIMDController(provideAccountAIMDController(cfg))
 	}
 	return svc
 }
@@ -523,6 +534,8 @@ func ProvideRateLimitService(
 	svc.SetSettingService(settingService)
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
 	svc.SetOllamaCloudUsageProbeScheduler(ollamaCloudUsage)
+	svc.SetAIMDController(provideAccountAIMDController(cfg))
+	svc.SetGroupRateGate(NewGroupRateGate(0.5, 10))
 	return svc
 }
 

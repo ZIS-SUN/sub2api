@@ -268,6 +268,9 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost:          "",
 		SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse:      "",
 		SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky:         "",
+		SettingKeyOpenAIAdvancedSchedulerWeightAccountAge:            "",
+		SettingKeyOpenAIAdvancedSchedulerWeightCooldownRecovery:      "",
+		SettingKeyOpenAIAdvancedSchedulerWeightQuotaPrediction:       "",
 
 		SettingKeyAllowUserViewErrorRequests: "false",
 	}
@@ -943,6 +946,9 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.OpenAIAdvancedSchedulerWeightUpstreamCost = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost])
 	result.OpenAIAdvancedSchedulerWeightPreviousResponse = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse])
 	result.OpenAIAdvancedSchedulerWeightSessionSticky = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky])
+	result.OpenAIAdvancedSchedulerWeightAccountAge = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightAccountAge])
+	result.OpenAIAdvancedSchedulerWeightCooldownRecovery = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightCooldownRecovery])
+	result.OpenAIAdvancedSchedulerWeightQuotaPrediction = strings.TrimSpace(settings[SettingKeyOpenAIAdvancedSchedulerWeightQuotaPrediction])
 	result.OpenAIAdvancedSchedulerEffectiveLBTopK = s.openAIAdvancedSchedulerEffectiveLBTopK()
 	effectiveWeights := s.openAIAdvancedSchedulerEffectiveWeights()
 	result.OpenAIAdvancedSchedulerEffectiveWeightPriority = formatOpenAIAdvancedSchedulerFloat(effectiveWeights.Priority)
@@ -1114,6 +1120,9 @@ func (s *SettingService) normalizeOpenAIAdvancedSchedulerOverrides(settings *Sys
 		&settings.OpenAIAdvancedSchedulerWeightUpstreamCost,
 		&settings.OpenAIAdvancedSchedulerWeightPreviousResponse,
 		&settings.OpenAIAdvancedSchedulerWeightSessionSticky,
+		&settings.OpenAIAdvancedSchedulerWeightAccountAge,
+		&settings.OpenAIAdvancedSchedulerWeightCooldownRecovery,
+		&settings.OpenAIAdvancedSchedulerWeightQuotaPrediction,
 	}
 	for _, target := range weights {
 		normalized, err := normalizeOptionalNonNegativeFloatString(*target)
@@ -1138,6 +1147,9 @@ func (s *SettingService) normalizeOpenAIAdvancedSchedulerOverrides(settings *Sys
 		UpstreamCost:     resolveOpenAIAdvancedSchedulerWeight(settings.OpenAIAdvancedSchedulerWeightUpstreamCost, effective.UpstreamCost),
 		PreviousResponse: resolveOpenAIAdvancedSchedulerWeight(settings.OpenAIAdvancedSchedulerWeightPreviousResponse, effective.PreviousResponse),
 		SessionSticky:    resolveOpenAIAdvancedSchedulerWeight(settings.OpenAIAdvancedSchedulerWeightSessionSticky, effective.SessionSticky),
+		AccountAge:       resolveOpenAIAdvancedSchedulerWeight(settings.OpenAIAdvancedSchedulerWeightAccountAge, effective.AccountAge),
+		CooldownRecovery: resolveOpenAIAdvancedSchedulerWeight(settings.OpenAIAdvancedSchedulerWeightCooldownRecovery, effective.CooldownRecovery),
+		QuotaPrediction:  resolveOpenAIAdvancedSchedulerWeight(settings.OpenAIAdvancedSchedulerWeightQuotaPrediction, effective.QuotaPrediction),
 	}
 	if !resolved.IsValid() {
 		return infraerrors.BadRequest("INVALID_OPENAI_ADVANCED_SCHEDULER_WEIGHT", "openai advanced scheduler weights must have finite non-zero base and total sums")

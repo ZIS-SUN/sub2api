@@ -287,6 +287,9 @@ type SystemSettings struct {
 	OpenAIAdvancedSchedulerWeightUpstreamCost              string
 	OpenAIAdvancedSchedulerWeightPreviousResponse          string
 	OpenAIAdvancedSchedulerWeightSessionSticky             string
+	OpenAIAdvancedSchedulerWeightAccountAge                string
+	OpenAIAdvancedSchedulerWeightCooldownRecovery          string
+	OpenAIAdvancedSchedulerWeightQuotaPrediction           string
 	OpenAIAdvancedSchedulerEffectiveLBTopK                 string
 	OpenAIAdvancedSchedulerEffectiveWeightPriority         string
 	OpenAIAdvancedSchedulerEffectiveWeightLoad             string

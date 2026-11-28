@@ -268,10 +268,16 @@ func (h *ConcurrencyHelper) TryAcquireAccountSlot(ctx context.Context, accountID
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
 func (h *ConcurrencyHelper) AcquireUserSlotWithWait(c *gin.Context, userID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
-	return h.acquireUserSlotWithWaitTimeout(c, userID, maxConcurrency, maxConcurrencyWait, isStream, streamStarted)
+	return h.acquireUserSlotWithWaitTimeout(c, userID, maxConcurrency, maxConcurrencyWait, 0, isStream, streamStarted)
 }
 
-func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userID int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
+// AcquireUserSlotWithWaitWeighted is like AcquireUserSlotWithWait but uses the
+// caller-supplied rpmLimit to compute a WFQ-adjusted queue depth (§6.2).
+func (h *ConcurrencyHelper) AcquireUserSlotWithWaitWeighted(c *gin.Context, userID int64, maxConcurrency, rpmLimit int, isStream bool, streamStarted *bool) (func(), error) {
+	return h.acquireUserSlotWithWaitTimeout(c, userID, maxConcurrency, maxConcurrencyWait, rpmLimit, isStream, streamStarted)
+}
+
+func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userID int64, maxConcurrency int, timeout time.Duration, rpmLimit int, isStream bool, streamStarted *bool) (func(), error) {
 	ctx := c.Request.Context()
 
 	// Try to acquire immediately
@@ -285,6 +291,12 @@ func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userI
 	}
 
 	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
+	if rpmLimit > 0 {
+		// WFQ: 高配额用户获得更深的等待队列（§6.2），上限为原始等待上限。
+		weight := service.UserFairQueueWeight(rpmLimit)
+		maxWait := service.CalculateMaxWait(maxConcurrency)
+		queueLimit = service.WeightedQueueLimit(maxConcurrency, weight, maxWait) - maxConcurrency
+	}
 	if queueLimit < 1 {
 		queueLimit = 1
 	}

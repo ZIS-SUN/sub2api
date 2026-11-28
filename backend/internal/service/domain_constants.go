@@ -658,6 +658,9 @@ const (
 	SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost          = "openai_advanced_scheduler_weight_upstream_cost"
 	SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse      = "openai_advanced_scheduler_weight_previous_response"
 	SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky         = "openai_advanced_scheduler_weight_session_sticky"
+	SettingKeyOpenAIAdvancedSchedulerWeightAccountAge            = "openai_advanced_scheduler_weight_account_age"
+	SettingKeyOpenAIAdvancedSchedulerWeightCooldownRecovery      = "openai_advanced_scheduler_weight_cooldown_recovery"
+	SettingKeyOpenAIAdvancedSchedulerWeightQuotaPrediction       = "openai_advanced_scheduler_weight_quota_prediction"
 
 	// SettingKeyBackendModeEnabled Backend 模式：禁用用户注册和自助服务，仅管理员可登录
 	SettingKeyBackendModeEnabled = "backend_mode_enabled"

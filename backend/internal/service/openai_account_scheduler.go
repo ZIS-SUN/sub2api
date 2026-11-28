@@ -301,6 +301,10 @@ type defaultOpenAIAccountScheduler struct {
 	metrics                openAIAccountSchedulerMetrics
 	stats                  *openAIAccountRuntimeStats
 	grokFreeQuotaGateCache sync.Map // key: int64(accountID), value: grokFreeQuotaGateCacheEntry
+	// accountCreatedAtCache: accountID → time.Time, populated in Select so that
+	// ReportResult can pass CreatedAt to the canary controller without an extra
+	// DB lookup on the hot path.
+	accountCreatedAtCache sync.Map
 }
 
 type openAISelectionProbeBudget struct {
@@ -1022,6 +1026,12 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 		if factor, ok := upstreamCostFactors[item.account.ID]; ok {
 			upstreamCostFactor = factor
 		}
+		accountAgeFactor := openAIAccountAgeFactor(item.account, now)
+		cooldownRecoveryFactor := openAICooldownRecoveryFactor(item.account, now)
+		quotaPredictionFactor := 0.0
+		if weights.QuotaPrediction > 0 {
+			quotaPredictionFactor = openAIQuotaTimeToCriticalFactor(item.account, now, 15)
+		}
 
 		item.score = weights.Priority*priorityFactor +
 			weights.Load*loadFactor +
@@ -1030,13 +1040,30 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 			weights.TTFT*ttftFactor +
 			weights.Reset*resetFactor +
 			weights.QuotaHeadroom*quotaHeadroomFactor +
-			weights.UpstreamCost*(upstreamCostFactor-openAIUpstreamCostNeutralFactor)
+			weights.UpstreamCost*(upstreamCostFactor-openAIUpstreamCostNeutralFactor) +
+			weights.AccountAge*accountAgeFactor +
+			weights.CooldownRecovery*cooldownRecoveryFactor +
+			weights.QuotaPrediction*quotaPredictionFactor
 		if req.StickyWeighted {
 			if req.PreviousResponseCanMove && req.StickyPreviousAccountID > 0 && item.account.ID == req.StickyPreviousAccountID {
 				item.score += weights.Previous
 			}
 			if req.StickyAccountID > 0 && item.account.ID == req.StickyAccountID {
 				item.score += weights.SessionSticky
+			}
+		}
+	}
+	// 组级 429 降速门：超阈值的分组候选评分乘以惩罚系数。
+	if s.service.rateLimitService != nil {
+		gate := s.service.rateLimitService.GroupGate()
+		if gate != nil {
+			for i := range candidates {
+				item := &candidates[i]
+				if len(item.account.GroupIDs) > 0 {
+					if groupID := item.account.GroupIDs[0]; groupID > 0 && gate.IsThrottled(groupID) {
+						item.score *= 0.5
+					}
+				}
 			}
 		}
 	}
@@ -1474,6 +1501,13 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 			filterStats.exclude("transport_incompatible")
 			continue
 		}
+		// 灰度放量：新账号按当前阶段概率纳入候选（nil 控制器直接通过）。
+		if !s.service.canary.Allow(account) {
+			filterStats.exclude("canary_rate")
+			continue
+		}
+		// 缓存 createdAt，供 ReportResult 在无 Account 对象时传给 canary.RecordSuccess。
+		s.accountCreatedAtCache.Store(account.ID, account.CreatedAt)
 		filtered = append(filtered, account)
 		loadReq = append(loadReq, AccountWithConcurrency{
 			ID:             account.ID,
@@ -1837,6 +1871,13 @@ func (s *defaultOpenAIAccountScheduler) ReportResult(accountID int64, success bo
 		return
 	}
 	s.stats.report(accountID, success, firstTokenMs)
+	if success && s.service != nil && s.service.canary != nil {
+		if raw, ok := s.accountCreatedAtCache.Load(accountID); ok {
+			if createdAt, ok := raw.(time.Time); ok {
+				s.service.canary.RecordSuccess(accountID, createdAt)
+			}
+		}
+	}
 }
 
 func (s *defaultOpenAIAccountScheduler) ReportSwitch() {
@@ -2033,6 +2074,9 @@ func openAIAdvancedSchedulerWeightOverrideSpecs() []openAIAdvancedSchedulerWeigh
 		{key: SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost, name: "upstream_cost"},
 		{key: SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse, name: "previous_response"},
 		{key: SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky, name: "session_sticky"},
+		{key: SettingKeyOpenAIAdvancedSchedulerWeightAccountAge, name: "account_age"},
+		{key: SettingKeyOpenAIAdvancedSchedulerWeightCooldownRecovery, name: "cooldown_recovery"},
+		{key: SettingKeyOpenAIAdvancedSchedulerWeightQuotaPrediction, name: "quota_prediction"},
 	}
 }
 
@@ -2677,6 +2721,9 @@ func (s *OpenAIGatewayService) openAIWSSchedulerWeights() GatewayOpenAIWSSchedul
 			UpstreamCost:  s.cfg.Gateway.OpenAIWS.SchedulerScoreWeights.UpstreamCost,
 			Previous:      s.cfg.Gateway.OpenAIWS.SchedulerScoreWeights.PreviousResponse,
 			SessionSticky: s.cfg.Gateway.OpenAIWS.SchedulerScoreWeights.SessionSticky,
+			AccountAge:       s.cfg.Gateway.OpenAIWS.SchedulerScoreWeights.AccountAge,
+			CooldownRecovery: s.cfg.Gateway.OpenAIWS.SchedulerScoreWeights.CooldownRecovery,
+			QuotaPrediction:  s.cfg.Gateway.OpenAIWS.SchedulerScoreWeights.QuotaPrediction,
 		}
 	}
 	return GatewayOpenAIWSSchedulerScoreWeightsView{
@@ -2690,6 +2737,9 @@ func (s *OpenAIGatewayService) openAIWSSchedulerWeights() GatewayOpenAIWSSchedul
 		UpstreamCost:  0.0,
 		Previous:      5.0,
 		SessionSticky: 3.0,
+		AccountAge:       0.0,
+		CooldownRecovery: 0.0,
+		QuotaPrediction:  0.0,
 	}
 }
 
@@ -2733,6 +2783,12 @@ func applyOpenAIAdvancedSchedulerWeightOverrides(
 			weights.Previous = value
 		case "session_sticky":
 			weights.SessionSticky = value
+		case "account_age":
+			weights.AccountAge = value
+		case "cooldown_recovery":
+			weights.CooldownRecovery = value
+		case "quota_prediction":
+			weights.QuotaPrediction = value
 		}
 	}
 	return weights
@@ -2750,6 +2806,12 @@ type GatewayOpenAIWSSchedulerScoreWeightsView struct {
 	UpstreamCost  float64
 	Previous      float64
 	SessionSticky float64
+	// AccountAge 账号年龄/信任度（新号 0.3 → 老号 1.0）；默认 0（关闭）。
+	AccountAge float64
+	// CooldownRecovery 熔断恢复程度（刚熔断 0 → 充分冷却 1）；默认 0（关闭）。
+	CooldownRecovery float64
+	// QuotaPrediction 配额紧张度预测因子（预计打满 → 0.0，宽裕 → 1.0）；默认 0（关闭）。
+	QuotaPrediction float64
 }
 
 func (w GatewayOpenAIWSSchedulerScoreWeightsView) configWeights() config.GatewayOpenAIWSSchedulerScoreWeights {
@@ -2764,6 +2826,9 @@ func (w GatewayOpenAIWSSchedulerScoreWeightsView) configWeights() config.Gateway
 		UpstreamCost:     w.UpstreamCost,
 		PreviousResponse: w.Previous,
 		SessionSticky:    w.SessionSticky,
+		AccountAge:       w.AccountAge,
+		CooldownRecovery: w.CooldownRecovery,
+		QuotaPrediction:  w.QuotaPrediction,
 	}
 }
 
@@ -2907,6 +2972,10 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 		if factor, ok := upstreamCostFactors[candidate.account.ID]; ok {
 			upstreamCostFactor = factor
 		}
+		quotaPredictionFactor := 0.0
+		if weights.QuotaPrediction > 0 {
+			quotaPredictionFactor = openAIQuotaTimeToCriticalFactor(candidate.account, now, 15)
+		}
 		baseScore := weights.Priority*priorityFactor +
 			weights.Load*loadFactor +
 			weights.Queue*queueFactor +
@@ -2914,7 +2983,8 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 			weights.TTFT*ttftFactor +
 			weights.Reset*resetFactor +
 			weights.QuotaHeadroom*quotaHeadroomFactor +
-			weights.UpstreamCost*(upstreamCostFactor-openAIUpstreamCostNeutralFactor)
+			weights.UpstreamCost*(upstreamCostFactor-openAIUpstreamCostNeutralFactor) +
+			weights.QuotaPrediction*quotaPredictionFactor
 		score := OpenAIAccountSchedulerScoreSnapshot{
 			BaseScore:             baseScore,
 			StickyWeightedEnabled: stickyWeightedEnabled,

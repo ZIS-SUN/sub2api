@@ -885,6 +885,14 @@ type GatewayService struct {
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	// dedup: 非流式请求并发去重器（nil 表示功能关闭）
+	dedup *RequestDeduplicator
+	// semanticCache: 非流式幂等请求响应缓存（nil 表示功能关闭）
+	semanticCache *SemanticCache
+	// lowPriority: 低优先级请求准入延时协调器（nil 表示功能关闭）
+	lowPriority *lowPriorityCoordinator
+	// spikeDetector: 令牌异常用量检测器（nil 表示功能关闭）
+	spikeDetector *TokenSpikeDetector
 }
 
 // NewGatewayService creates a new GatewayService
@@ -955,6 +963,33 @@ func NewGatewayService(
 		balanceNotifyService:  balanceNotifyService,
 		userPlatformQuotaRepo: userPlatformQuotaRepo,
 	}
+	if cfg != nil && cfg.Gateway.RequestDedup.Enabled {
+		svc.dedup = NewRequestDeduplicator()
+	}
+	if cfg != nil && cfg.Gateway.SemanticCache.Enabled {
+		ttl := time.Duration(cfg.Gateway.SemanticCache.TTLSeconds) * time.Second
+		if ttl <= 0 {
+			ttl = 60 * time.Second
+		}
+		maxItems := cfg.Gateway.SemanticCache.MaxItems
+		if maxItems <= 0 {
+			maxItems = 2000
+		}
+		svc.semanticCache = NewSemanticCache(ttl, maxItems)
+	}
+	if cfg != nil && cfg.Gateway.LowPriority.DelayMs > 0 {
+		svc.lowPriority = &lowPriorityCoordinator{
+			delay:       time.Duration(cfg.Gateway.LowPriority.DelayMs) * time.Millisecond,
+			maxInFlight: cfg.Gateway.LowPriority.MaxInFlight,
+		}
+	}
+	if cfg != nil && cfg.Gateway.TokenSpike.Enabled {
+		svc.spikeDetector = NewTokenSpikeDetector(TokenSpikeConfig{
+			WindowMinutes:        cfg.Gateway.TokenSpike.WindowMinutes,
+			SpikeThreshold:       cfg.Gateway.TokenSpike.SpikeThreshold,
+			BlockDurationSeconds: cfg.Gateway.TokenSpike.BlockDurationSeconds,
+		})
+	}
 	if compositeResolver != nil {
 		compositeResolver.SetModelOwnershipResolver(svc.resolveCompositeModelOwnership)
 	}
@@ -971,6 +1006,22 @@ func NewGatewayService(
 		svc.initDebugGatewayBodyFile(path)
 	}
 	return svc
+}
+
+// RecordAndCheckTokenSpike 记录令牌用量并返回是否触发突增。
+func (s *GatewayService) RecordAndCheckTokenSpike(apiKeyID int64, tokens int) bool {
+	if s == nil {
+		return false
+	}
+	return s.spikeDetector.Record(apiKeyID, tokens)
+}
+
+// IsTokenSpikeBlocked 返回令牌是否在临时限速窗口内。
+func (s *GatewayService) IsTokenSpikeBlocked(apiKeyID int64) bool {
+	if s == nil {
+		return false
+	}
+	return s.spikeDetector.IsBlocked(apiKeyID)
 }
 
 // GenerateSessionHash 从预解析请求计算粘性会话 hash
@@ -1392,6 +1443,15 @@ func (s *GatewayService) getOAuthToken(ctx context.Context, account *Account) (s
 // GetAvailableModels returns the list of models available for a group
 // It aggregates model_mapping keys from all schedulable accounts in the group
 
+// AcquireLowPriority 执行低优先级请求的准入延时（§5.4）。
+// 返回 false 表示被拒绝（in-flight 已满或 context 取消），调用方应返回 503。
+func (s *GatewayService) AcquireLowPriority(ctx context.Context) bool {
+	if s == nil || s.lowPriority == nil {
+		return true
+	}
+	return s.lowPriority.acquire(ctx)
+}
+
 // DoGrokNativeResponsesJSON POSTs a non-streaming Responses body to the account's
 // Grok upstream and returns the raw JSON body. Used by /v1/web_search.
 // Gin-free: UA is always the pinned Grok CLI identity (resolveGrokUpstreamUserAgent ignores inbound).
@@ -1438,6 +1498,19 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+
+	// §5.2 并发去重：同一账号 + 相同请求体同时发起的 Grok native 搜索只打一次上游。
+	if s.dedup != nil {
+		key := NonStreamingRequestKey(account.ID, fmt.Sprintf("grok:%d", account.ID), body)
+		result, _, dedupErr := s.dedup.Do(ctx, key, func() ([]byte, error) {
+			return s.doGrokNativeResponsesJSON(ctx, upstreamReq, proxyURL, account)
+		})
+		return result, dedupErr
+	}
+	return s.doGrokNativeResponsesJSON(ctx, upstreamReq, proxyURL, account)
+}
+
+func (s *GatewayService) doGrokNativeResponsesJSON(ctx context.Context, upstreamReq *http.Request, proxyURL string, account *Account) ([]byte, error) {
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, Reason: GatewayFailureReason("grok_search_transport")}

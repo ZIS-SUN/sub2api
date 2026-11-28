@@ -293,8 +293,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 获取订阅信息（可能为nil）- 提前获取用于后续检查
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
-	// 1. 首先获取用户并发槽位
-	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
+	// 1. 首先获取用户并发槽位（WFQ：RPM 配额决定排队深度，§6.2）
+	userRPM := 0
+	if apiKey.User != nil {
+		userRPM = apiKey.User.RPMLimit
+	}
+	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWaitWeighted(c, subject.UserID, subject.Concurrency, userRPM, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)
@@ -673,6 +677,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					).Error("gateway.record_usage_failed", zap.Error(err))
 				}
 			})
+			// 令牌异常用量检测（§10.1）：突增时记录告警，不阻断本次请求。
+			if result != nil {
+				totalTokens := result.Usage.InputTokens + result.Usage.OutputTokens
+				if h.gatewayService.RecordAndCheckTokenSpike(apiKey.ID, totalTokens) {
+					logger.L().With(
+						zap.String("component", "handler.gateway.messages"),
+						zap.Int64("api_key_id", apiKey.ID),
+						zap.String("model", reqModel),
+						zap.Int("total_tokens", totalTokens),
+					).Warn("token_spike_detected")
+				}
+			}
 			return
 		}
 	}
@@ -962,6 +978,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if channelMapping.Mapped {
 				// 选号按客户端模型，转发按渠道映射后的模型：模型级账号状态按选号模型记录。
 				requestCtx = service.WithGatewaySchedulingModel(requestCtx, reqModel)
+			}
+			// §5.4 低优先级请求准入延时：batch/low 优先级请求先等待，
+			// 让 Q0/Q1 在线流量优先获得账号槽位。
+			if service.IsLowPriorityRequest(c.GetHeader(service.RequestPriorityHeader)) {
+				if !h.gatewayService.AcquireLowPriority(requestCtx) {
+					h.errorResponse(c, http.StatusServiceUnavailable, "overloaded", "Low-priority request queue full, retry later")
+					return
+				}
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()

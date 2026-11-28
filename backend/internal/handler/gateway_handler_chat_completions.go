@@ -138,7 +138,11 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
-	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
+	userRPM := 0
+	if apiKey.User != nil {
+		userRPM = apiKey.User.RPMLimit
+	}
+	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWaitWeighted(c, subject.UserID, subject.Concurrency, userRPM, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.cc.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", streamStarted)

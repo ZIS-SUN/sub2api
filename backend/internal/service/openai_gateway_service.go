@@ -508,6 +508,9 @@ type OpenAIGatewayService struct {
 	openaiOAuth429WindowCount           atomic.Int64
 	openaiWSRetryMetrics                openAIWSRetryMetrics
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
+
+	// canary: 账号灰度放量控制器（nil 表示功能关闭，所有账号直接通过）
+	canary *AccountCanaryController
 	codexSnapshotThrottle               *accountWriteThrottle
 	openAIModelsCache                   openAIModelsCache
 	openaiCompatSessionResponses        sessionMemoryCache
@@ -592,6 +595,12 @@ func NewOpenAIGatewayService(
 	}
 	if openAITokenProvider != nil {
 		openAITokenProvider.SetAccountRuntimeBlocker(svc)
+	}
+	if cfg != nil && cfg.Gateway.AccountCanary.Enabled {
+		svc.canary = NewAccountCanaryController()
+		if rateLimitService != nil {
+			rateLimitService.SetCanaryController(svc.canary)
+		}
 	}
 	svc.logOpenAIWSModeBootstrap()
 	return svc

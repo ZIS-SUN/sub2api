@@ -1029,6 +1029,54 @@ type ConcurrencyConfig struct {
 	PingInterval int `mapstructure:"ping_interval"`
 }
 
+// GatewayAccountAIMDConfig 账号级 AIMD 自适应并发配置。
+// 只作用于管理端配置了正数并发上限的账号，有效并发永远不超过配置值。
+type GatewayAccountAIMDConfig struct {
+	// Enabled: 是否启用（默认 false，关闭时调度行为与原来完全一致）
+	Enabled bool `mapstructure:"enabled"`
+	// SuccessesPerIncrease: 冷却结束后每连续成功多少个请求，有效并发 +1
+	SuccessesPerIncrease int `mapstructure:"successes_per_increase"`
+}
+
+// GatewayAccountCanaryConfig 新账号灰度放量配置。
+type GatewayAccountCanaryConfig struct {
+	// Enabled: 是否启用（默认 false，关闭时所有账号直接通过，行为与原来一致）
+	Enabled bool `mapstructure:"enabled"`
+}
+
+// GatewayTokenSpikeConfig 令牌异常用量检测配置（§10.1）。
+type GatewayTokenSpikeConfig struct {
+	// Enabled: 是否启用（默认 false）
+	Enabled              bool    `mapstructure:"enabled"`
+	WindowMinutes        int     `mapstructure:"window_minutes"`
+	SpikeThreshold       float64 `mapstructure:"spike_threshold"`
+	BlockDurationSeconds int     `mapstructure:"block_duration_seconds"`
+}
+
+// GatewayRequestDedupConfig 非流式请求并发去重配置。
+type GatewayRequestDedupConfig struct {
+	// Enabled: 是否启用（默认 false，关闭时行为与原来完全一致）
+	Enabled bool `mapstructure:"enabled"`
+}
+
+// GatewaySemanticCacheConfig 语义缓存配置（§5.1）。
+type GatewaySemanticCacheConfig struct {
+	// Enabled: 是否启用（默认 false）
+	Enabled bool `mapstructure:"enabled"`
+	// TTLSeconds: 缓存条目存活时间（秒），默认 60
+	TTLSeconds int `mapstructure:"ttl_seconds"`
+	// MaxItems: 最大条目数，超出后随机淘汰，默认 2000
+	MaxItems int `mapstructure:"max_items"`
+}
+
+// GatewayLowPriorityConfig 低优先级请求准入延时配置（§5.4）。
+type GatewayLowPriorityConfig struct {
+	// DelayMs: 低优先级请求进入 failover 前的等待时间（毫秒），0 表示关闭
+	DelayMs int `mapstructure:"delay_ms"`
+	// MaxInFlight: 允许同时在延时等待中的低优先级请求数，0 表示不限
+	MaxInFlight int `mapstructure:"max_in_flight"`
+}
+
 type ImageConcurrencyConfig struct {
 	// Enabled: 是否启用图片生成独立并发限制，默认关闭以保持现有行为
 	Enabled bool `mapstructure:"enabled"`
@@ -1192,6 +1240,24 @@ type GatewayConfig struct {
 	MaxAccountSwitchesGemini int `mapstructure:"max_account_switches_gemini"`
 	// Gemini 同账号重试次数（429/5xx 等可重试错误在换号前对同一账号的重发次数，不含首次请求）
 	MaxSameAccountRetriesGemini int `mapstructure:"max_same_account_retries_gemini"`
+
+	// AccountAIMD: 账号级 AIMD 自适应并发（429 时有效并发减半，连续成功后逐步恢复；默认关闭）
+	AccountAIMD GatewayAccountAIMDConfig `mapstructure:"account_aimd"`
+
+	// AccountCanary: 新账号灰度放量控制（默认关闭）
+	AccountCanary GatewayAccountCanaryConfig `mapstructure:"account_canary"`
+
+	// TokenSpike: 令牌异常用量检测（默认关闭）
+	TokenSpike GatewayTokenSpikeConfig `mapstructure:"token_spike"`
+
+	// RequestDedup: 非流式请求并发去重（相同请求只发一次上游，结果共享；默认关闭）
+	RequestDedup GatewayRequestDedupConfig `mapstructure:"request_dedup"`
+
+	// SemanticCache: 非流式幂等请求语义缓存（命中直接返回，零上游调用；默认关闭）
+	SemanticCache GatewaySemanticCacheConfig `mapstructure:"semantic_cache"`
+
+	// LowPriority: 低优先级请求准入延时（让在线流量优先获得账号槽位；默认关闭）
+	LowPriority GatewayLowPriorityConfig `mapstructure:"low_priority"`
 
 	// Antigravity 429 fallback 限流时间（分钟），解析重置时间失败时使用
 	AntigravityFallbackCooldownMinutes int `mapstructure:"antigravity_fallback_cooldown_minutes"`
@@ -1464,10 +1530,16 @@ type GatewayOpenAIWSSchedulerScoreWeights struct {
 	// PreviousResponse/SessionSticky 仅在开启 OpenAI 高级调度的粘性加权时生效。
 	PreviousResponse float64 `mapstructure:"previous_response"`
 	SessionSticky    float64 `mapstructure:"session_sticky"`
+	// AccountAge 账号年龄/信任度因子（新号低权重，老号高权重）；默认 0（关闭）。
+	AccountAge float64 `mapstructure:"account_age"`
+	// CooldownRecovery 距上次熔断恢复程度因子（刚熔断 0 → 充分冷却 1）；默认 0（关闭）。
+	CooldownRecovery float64 `mapstructure:"cooldown_recovery"`
+	// QuotaPrediction 配额紧张度预测因子（预计 <=criticalMinutes 内打满 → 0.0，宽裕 → 1.0）；默认 0（关闭）。
+	QuotaPrediction float64 `mapstructure:"quota_prediction"`
 }
 
 func (w GatewayOpenAIWSSchedulerScoreWeights) BaseWeightSum() float64 {
-	return w.Priority + w.Load + w.Queue + w.ErrorRate + w.TTFT + w.Reset + w.QuotaHeadroom + w.UpstreamCost
+	return w.Priority + w.Load + w.Queue + w.ErrorRate + w.TTFT + w.Reset + w.QuotaHeadroom + w.UpstreamCost + w.AccountAge + w.CooldownRecovery + w.QuotaPrediction
 }
 
 func (w GatewayOpenAIWSSchedulerScoreWeights) TotalWeightSum() float64 {
@@ -1478,6 +1550,7 @@ func (w GatewayOpenAIWSSchedulerScoreWeights) IsValid() bool {
 	for _, weight := range []float64{
 		w.Priority, w.Load, w.Queue, w.ErrorRate, w.TTFT, w.Reset,
 		w.QuotaHeadroom, w.UpstreamCost, w.PreviousResponse, w.SessionSticky,
+		w.AccountAge, w.CooldownRecovery, w.QuotaPrediction,
 	} {
 		if weight < 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
 			return false
@@ -2529,6 +2602,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.max_account_switches", 10)
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)
 	viper.SetDefault("gateway.max_same_account_retries_gemini", 4)
+	viper.SetDefault("gateway.account_aimd.enabled", false)
+	viper.SetDefault("gateway.account_aimd.successes_per_increase", 20)
 	viper.SetDefault("gateway.force_codex_cli", false)
 	viper.SetDefault("gateway.disable_codex_identity_enforcement", false)
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)

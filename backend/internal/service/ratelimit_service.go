@@ -36,8 +36,14 @@ type RateLimitService struct {
 	// ratelimit_service_ollama_429.go for how real-Ollama 429s schedule an async
 	// probe to learn the true usage-window reset.
 	ollamaCloudUsageProbe ollamaCloudUsageProbeScheduler
-	usageCacheMu          sync.RWMutex
-	usageCache            map[int64]*geminiUsageCacheEntry
+	// aimd: 账号级 AIMD 自适应并发控制器，nil 表示功能关闭。
+	aimd *AccountAIMDController
+	// canary: 账号灰度放量控制器，nil 表示功能关闭。
+	canary *AccountCanaryController
+	// groupGate: 组级 429 降速门，nil 表示功能关闭。
+	groupGate    *GroupRateGate
+	usageCacheMu sync.RWMutex
+	usageCache   map[int64]*geminiUsageCacheEntry
 
 	// OpenAI Team 联动熔断的进程内去重：teamID → 去重窗口截止时间
 	openaiTeamLinkedMu     sync.Mutex
@@ -130,6 +136,35 @@ func (s *RateLimitService) SetSettingService(settingService *SettingService) {
 // SetTokenCacheInvalidator 设置 token 缓存清理器（可选依赖）
 func (s *RateLimitService) SetTokenCacheInvalidator(invalidator TokenCacheInvalidator) {
 	s.tokenCacheInvalidator = invalidator
+}
+
+// SetAIMDController 注入 AIMD 控制器；nil 表示关闭功能。
+func (s *RateLimitService) SetAIMDController(c *AccountAIMDController) {
+	if s != nil {
+		s.aimd = c
+	}
+}
+
+// SetCanaryController 注入账号灰度放量控制器；nil 表示关闭功能。
+func (s *RateLimitService) SetCanaryController(c *AccountCanaryController) {
+	if s != nil {
+		s.canary = c
+	}
+}
+
+// SetGroupRateGate 注入组级 429 降速门；nil 表示关闭功能。
+func (s *RateLimitService) SetGroupRateGate(g *GroupRateGate) {
+	if s != nil {
+		s.groupGate = g
+	}
+}
+
+// GroupGate 返回组级 429 降速门实例（可能为 nil）。
+func (s *RateLimitService) GroupGate() *GroupRateGate {
+	if s == nil {
+		return nil
+	}
+	return s.groupGate
 }
 
 func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocker) {
@@ -583,6 +618,21 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		shouldDisable = s.handle403(ctx, account, upstreamMsg, responseBody)
 	case 429:
 		s.handle429(ctx, account, headers, responseBody)
+		// AIMD 乘性减：有效并发减半；冷却时长从 Retry-After 解析（无则为 0，冻结由 handle429 侧控制）。
+		if s.aimd != nil && account != nil && account.Concurrency > 0 {
+			cooldown := upstreamRetryAfterCooldown(headers, time.Now())
+			s.aimd.OnRateLimited(account.ID, account.Concurrency, cooldown)
+		}
+		// Canary 回退：429 表明新账号质量不佳，降低其灰度阶段。
+		if s.canary != nil && account != nil {
+			s.canary.RecordFailure(account.ID)
+		}
+		// 组级 429 降速门：记录本次 429，供调度器降低整组权重。
+		if s.groupGate != nil && account != nil && len(account.GroupIDs) > 0 {
+			if groupID := account.GroupIDs[0]; groupID > 0 {
+				s.groupGate.Record(groupID, true)
+			}
+		}
 		shouldDisable = false
 	case 529:
 		// Handled after pool/custom-code policy gates above.
@@ -1351,6 +1401,12 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 			}
 		}
 
+		// 上游显式给出 Retry-After 时以其为冷却时长，优先于本地兜底秒数；
+		// 不受兜底开关影响，上限沿用 maxRateLimit429CooldownSeconds。
+		if s.applyRetryAfterRateLimit(ctx, account, headers, "retry_after") {
+			return
+		}
+
 		// Anthropic 平台：没有限流重置时间的 429 可能是非真实限流（如 Extra usage required），
 		// 不适合按 5h/7d 窗口长时间封禁；但完全不标记会导致账号永不冷却，
 		// 调度器让每个请求反复撞同一批持续 429 的账号（failover 预算被白白烧掉，
@@ -1373,6 +1429,9 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	ts, err := strconv.ParseInt(resetTimestamp, 10, 64)
 	if err != nil {
 		slog.Warn("rate_limit_reset_parse_failed", "reset_timestamp", resetTimestamp, "error", err)
+		if s.applyRetryAfterRateLimit(ctx, account, headers, "reset_parse_failed_retry_after") {
+			return
+		}
 		s.apply429FallbackRateLimit(ctx, account, "reset_parse_failed")
 		return
 	}
