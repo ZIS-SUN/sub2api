@@ -338,7 +338,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						)
 						return
 					}
-					if c.Writer.Size() != writerSizeBeforeForward {
+					// 只向客户端写出过 SSE 保活注释时，客户端尚未收到有效内容，换号重试
+					// 仍可复用同一条响应流。
+					writtenSize := c.Writer.Size()
+					if failoverErr.SafeToFailoverAfterWrite {
+						writtenSize = service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
+					}
+					if writtenSize != writerSizeBeforeForward {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return

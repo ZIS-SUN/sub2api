@@ -332,28 +332,61 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
 
-	writeLine := func(line string) {
-		if clientDisconnected {
-			return
+	// 流中出现过的模型输出（正文 / 推理 / 工具调用）与上游 error 载荷。两者独立于
+	// refusalDetector 的开关记录，小请求同样要据此判断能否换号重试。
+	semanticOutputSeen := false
+	// 已向客户端写出保活注释以外的字节。只写过 ": keepalive" 这类注释或空行时，
+	// 客户端尚未收到任何有效内容，换号重试可以继续复用同一条响应流。
+	semanticOutputStarted := false
+	streamErrorSeen := false
+	var streamErrorPayload []byte
+	errorOnlySoFar := func() bool {
+		return !semanticOutputSeen && streamErrorSeen
+	}
+	// holdLine 报告某一行是否需要暂缓写给客户端。
+	holdLine := func(line string) bool {
+		if !refusalDetector.Enabled() {
+			// 请求体低于静默拒答检测阈值时原本逐行立即透传，第一行保活注释就会让
+			// 响应失去回退机会。这里只放行注释与空行（保持连接），其余行等出现真实输出后再写。
+			return !semanticOutputStarted && !semanticOutputSeen && !isOpenAISSENonSemanticLine(line)
 		}
-		if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
-			pendingLines = append(pendingLines, line)
-			return
+		if clientOutputStarted {
+			return false
 		}
-		if !clientOutputStarted {
-			writeStreamHeaders()
-			for _, pending := range pendingLines {
-				if _, werr := c.Writer.WriteString(pending + "\n"); werr != nil {
-					clientDisconnected = true
-					logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing",
-						zap.Error(werr),
-						zap.String("request_id", requestID),
-					)
-					return
-				}
+		if !refusalDetector.ShouldReleaseClientOutput() {
+			return true
+		}
+		// 检测器遇到 error 事件即放行；error-only 的流继续暂缓，交给换号重试处理。
+		return errorOnlySoFar()
+	}
+	writePendingLines := func() bool {
+		for _, pending := range pendingLines {
+			if _, werr := c.Writer.WriteString(pending + "\n"); werr != nil {
+				clientDisconnected = true
+				logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing",
+					zap.Error(werr),
+					zap.String("request_id", requestID),
+				)
+				return false
 			}
-			pendingLines = pendingLines[:0]
+			if !isOpenAISSENonSemanticLine(pending) {
+				semanticOutputStarted = true
+			}
+		}
+		pendingLines = pendingLines[:0]
+		return true
+	}
+
+	// writeRawLine 写出一行已经决定要立即发出的内容，并维护输出状态。
+	writeRawLine := func(line string) {
+		if !clientOutputStarted {
 			clientOutputStarted = true
+		}
+		if isOpenAISSENonSemanticLine(line) {
+			// 记录保活注释/空行的字节数：handler 据此判断客户端是否只收到过这类行。
+			recordOpenAIStreamKeepaliveBytes(c, len(line)+1)
+		} else {
+			semanticOutputStarted = true
 		}
 		if _, werr := c.Writer.WriteString(line + "\n"); werr != nil {
 			clientDisconnected = true
@@ -364,13 +397,56 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	writeLine := func(line string) {
+		if clientDisconnected {
+			return
+		}
+		if holdLine(line) {
+			pendingLines = append(pendingLines, line)
+			return
+		}
+		if len(pendingLines) > 0 && isOpenAISSENonSemanticLine(line) {
+			// 保活注释/空行直接写出即可，不打散仍在暂缓的内容；暂缓的行保持原有顺序，
+			// 等到真实输出到达或流结束时再写。
+			if !clientOutputStarted {
+				writeStreamHeaders()
+			}
+			writeRawLine(line)
+			return
+		}
+		if !clientOutputStarted {
+			writeStreamHeaders()
+		}
+		if len(pendingLines) > 0 && !writePendingLines() {
+			return
+		}
+		writeRawLine(line)
+	}
+
+	pendingEventType := ""
 	for scanner.Scan() {
 		line := scanner.Text()
 		refusalDetector.ObserveSSELine(line)
+		if eventType, ok := extractOpenAISSEEventLine(line); ok {
+			pendingEventType = strings.TrimSpace(eventType)
+			if isOpenAIChatStreamErrorEvent(pendingEventType) {
+				streamErrorSeen = true
+			}
+		} else if strings.TrimSpace(line) == "" {
+			pendingEventType = ""
+		}
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
+				if isOpenAIChatStreamSemanticOutput(payload, pendingEventType) {
+					semanticOutputSeen = true
+				} else if isOpenAIChatStreamErrorPayload(payload, pendingEventType) {
+					streamErrorSeen = true
+					if len(streamErrorPayload) == 0 {
+						streamErrorPayload = []byte(trimmedPayload)
+					}
+				}
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				if u := extractCCStreamUsage(payload); u != nil {
@@ -425,10 +501,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		errors.Is(scanErr, context.Canceled) ||
 		errors.Is(scanErr, context.DeadlineExceeded)
 
+	// 上游返回 HTTP 200，但流里只有 error 事件、没有任何模型输出。按等价的上游
+	// 502 处理（更新账号状态并换号重试），而不是把中转站的报错原样交给客户端。
+	if scanErr == nil && !clientDisconnected && errorOnlySoFar() {
+		if failoverErr := s.newOpenAIStreamErrorFailover(c, account, upstreamModel, requestID, resp.Header, streamErrorPayload, clientOutputStarted); failoverErr != nil {
+			return nil, failoverErr
+		}
+	}
+
 	// 上游在任何终止信号之前结束：连接被 reset（scanErr != nil）或干净 EOF。
 	// 两者都不能再记成功——此前统一返回 nil error，把上游截断伪装成
 	// `HTTP 200 + usage 0/0`，客户端收到半截回答且 Ops 侧完全无感。
-	if !clientAborted && terminal.IsTruncated(clientOutputStarted) {
+	if !clientAborted && terminal.IsTruncated(semanticOutputStarted) {
 		cause := scanErr
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated
@@ -439,11 +523,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.Int64("account_id", account.ID),
 			zap.String("upstream_model", upstreamModel),
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
-			zap.Bool("client_output_started", clientOutputStarted),
+			zap.Bool("client_output_started", semanticOutputStarted),
+			zap.Bool("client_keepalive_written", clientOutputStarted),
 		)
-		if !clientOutputStarted {
-			// 响应头尚未提交：可以透明换号重试，客户端不会看到半截流。
-			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+		if !semanticOutputStarted {
+			// 客户端尚未收到有效内容：可以换号重试。只写出过保活注释时，重试继续
+			// 复用同一条响应流（注释对客户端没有语义）。
+			failoverErr := newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+			failoverErr.SafeToFailoverAfterWrite = clientOutputStarted
+			return nil, failoverErr
 		}
 		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
 		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
@@ -451,23 +539,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
 	}
 
-	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
+	if scanErr == nil && !clientDisconnected && !semanticOutputStarted {
 		if refusalDetector.IsSilentRefusal() {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
 		if len(pendingLines) > 0 {
 			writeStreamHeaders()
-			for _, pending := range pendingLines {
-				if _, werr := c.Writer.WriteString(pending + "\n"); werr != nil {
-					clientDisconnected = true
-					logger.L().Debug("openai chat_completions raw: client disconnected during final flush",
-						zap.Error(werr),
-						zap.String("request_id", requestID),
-					)
-					break
-				}
-			}
-			if !clientDisconnected {
+			if writePendingLines() {
 				c.Writer.Flush()
 				clientOutputStarted = true
 			}
@@ -475,6 +553,145 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	return resultWithUsage(), nil
+}
+
+// newOpenAIStreamErrorFailover 把"HTTP 200 + 流内 error 且无模型输出"转换为与等价
+// 上游 502 相同的账号状态更新与换号决策。keepaliveWritten 表示客户端只收到过 SSE
+// 注释，此时换号重试可以继续复用同一条响应流。
+func (s *OpenAIGatewayService) newOpenAIStreamErrorFailover(
+	c *gin.Context,
+	account *Account,
+	upstreamModel string,
+	upstreamRequestID string,
+	upstreamHeaders http.Header,
+	errorPayload []byte,
+	keepaliveWritten bool,
+) *UpstreamFailoverError {
+	statusCode := http.StatusBadGateway
+	if len(errorPayload) == 0 {
+		errorPayload = []byte(`{"error":{"message":"Upstream error, please retry.","type":"upstream_error"}}`)
+	}
+	if account != nil && account.Platform == PlatformGrok {
+		s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(c.Request.Context(), upstreamModel), account, statusCode, upstreamHeaders, errorPayload)
+		if !s.shouldFailoverGrokUpstreamError(statusCode, errorPayload) {
+			return nil
+		}
+	} else if !s.shouldFailoverUpstreamError(statusCode) {
+		return nil
+	}
+
+	message := strings.TrimSpace(gjson.GetBytes(errorPayload, "error.message").String())
+	if message == "" {
+		message = strings.TrimSpace(gjson.GetBytes(errorPayload, "response.error.message").String())
+	}
+	if message == "" {
+		message = "Upstream error, please retry."
+	}
+	logger.L().Warn("openai chat_completions raw: upstream returned an error event without model output",
+		zap.Int64("account_id", accountIDOrZero(account)),
+		zap.String("request_id", upstreamRequestID),
+		zap.String("upstream_model", upstreamModel),
+		zap.String("upstream_message", message),
+		zap.Bool("client_keepalive_written", keepaliveWritten),
+	)
+	setOpsUpstreamError(c, statusCode, message, "")
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           opsUpstreamPlatform(account),
+		AccountID:          accountIDOrZero(account),
+		AccountName:        accountNameOrEmpty(account),
+		UpstreamStatusCode: statusCode,
+		UpstreamRequestID:  upstreamRequestID,
+		Kind:               "failover",
+		Message:            message,
+	})
+
+	return &UpstreamFailoverError{
+		StatusCode:               statusCode,
+		ResponseBody:             errorPayload,
+		ResponseHeaders:          upstreamHeaders.Clone(),
+		SafeToFailoverAfterWrite: keepaliveWritten,
+	}
+}
+
+// isOpenAISSENonSemanticLine 判断是否为对客户端没有语义的行：空行，或以冒号开头的
+// SSE 注释行（仅用于保活）。
+func isOpenAISSENonSemanticLine(line string) bool {
+	trimmed := strings.TrimLeft(line, " \t\r")
+	return trimmed == "" || strings.HasPrefix(trimmed, ":")
+}
+
+// isOpenAIChatStreamErrorEvent 判断 SSE 事件类型是否表示上游错误。
+func isOpenAIChatStreamErrorEvent(eventType string) bool {
+	return eventType == "error" || eventType == "response.failed"
+}
+
+func accountIDOrZero(account *Account) int64 {
+	if account == nil {
+		return 0
+	}
+	return account.ID
+}
+
+func accountNameOrEmpty(account *Account) string {
+	if account == nil {
+		return ""
+	}
+	return account.Name
+}
+
+func opsUpstreamPlatform(account *Account) string {
+	if account == nil {
+		return ""
+	}
+	return account.Platform
+}
+
+// isOpenAIChatStreamSemanticOutput 判断一条 SSE data 载荷是否携带模型输出
+// （正文、推理内容或工具调用）。仅有 role、空 delta、usage 等框架性字段不算。
+func isOpenAIChatStreamSemanticOutput(payload, eventType string) bool {
+	choices := gjson.Get(payload, "choices")
+	if choices.IsArray() {
+		for _, choice := range choices.Array() {
+			delta := choice.Get("delta")
+			for _, field := range []string{"content", "reasoning_content", "reasoning"} {
+				if value := delta.Get(field); value.Exists() && strings.TrimSpace(value.String()) != "" {
+					return true
+				}
+			}
+			if calls := delta.Get("tool_calls"); calls.IsArray() && len(calls.Array()) > 0 {
+				return true
+			}
+			if fn := delta.Get("function_call"); fn.Exists() && (fn.Get("name").String() != "" || fn.Get("arguments").String() != "") {
+				return true
+			}
+			if text := choice.Get("text"); text.Exists() && strings.TrimSpace(text.String()) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	if eventType == "" {
+		eventType = strings.TrimSpace(gjson.Get(payload, "type").String())
+	}
+	switch eventType {
+	case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta",
+		"response.reasoning_text.delta", "response.function_call_arguments.delta", "response.output_item.added":
+		return true
+	}
+	return false
+}
+
+// isOpenAIChatStreamErrorPayload 判断一条 SSE data 载荷是否为上游错误事件。
+func isOpenAIChatStreamErrorPayload(payload, eventType string) bool {
+	if isOpenAIChatStreamErrorEvent(eventType) {
+		return true
+	}
+	if eventType == "" && isOpenAIChatStreamErrorEvent(strings.TrimSpace(gjson.Get(payload, "type").String())) {
+		return true
+	}
+	return gjson.Get(payload, "error").IsObject()
 }
 
 // ensureOpenAIChatStreamUsage 确保 raw Chat Completions 流式请求会让上游返回 usage。

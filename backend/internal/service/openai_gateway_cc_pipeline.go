@@ -69,6 +69,10 @@ func (s *OpenAIGatewayService) newStreamHeaderWriter(c *gin.Context, upstream ht
 			return
 		}
 		headersWritten = true
+		// 换号重试复用同一条响应流时，首次尝试已提交过 SSE 响应头，不得重复提交。
+		if c.Writer.Written() {
+			return
+		}
 		if s.responseHeaderFilter != nil {
 			responseheaders.WriteFilteredHeaders(c.Writer.Header(), upstream, s.responseHeaderFilter)
 		}
